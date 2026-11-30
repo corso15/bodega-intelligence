@@ -1,0 +1,36 @@
+{
+  "_doc": "Perfil de Bodega Intelligence. Aplicarlo (`brain profile apply`) autoriza expresamente estas fuentes de solo lectura. Solo se añaden las que existen en el Mac.",
+  "scopes": {
+    "biz:la-esquina": {"title": "Bodega La Esquina (Gastos Juncal)", "confidential": true, "reads": []},
+    "biz:la-nina": {"title": "Bodega La Niña (Gastos Triana)", "confidential": true, "reads": []},
+    "project:bodega-intelligence": {"title": "Bodega Intelligence (app de gestión de ambos locales)", "confidential": true,
+                                     "reads": ["biz:la-esquina", "biz:la-nina"]}
+  },
+  "projects": [
+    {"match": "*/bodega-intelligence", "scope": "project:bodega-intelligence"},
+    {"match": "*/-bodega-intelligence", "scope": "project:bodega-intelligence"},
+    {"match": "*/Bodega Ingesta", "scope": "project:bodega-intelligence"}
+  ],
+  "sources": [
+    {"name": "claude-memory", "kind": "claude-memory", "scope": "shared",
+     "roots": ["~/bodega-intelligence", "~/-bodega-intelligence", "~/code/bodega-intelligence", "~/code/-bodega-intelligence",
+               "~/Projects/bodega-intelligence", "~/Developer/bodega-intelligence", "~/Documents/bodega-intelligence",
+               "~/Desktop/bodega-intelligence", "~/Documents/GitHub/-bodega-intelligence"]},
+    {"name": "repo-bodega-intelligence", "kind": "git", "scope": "project:bodega-intelligence",
+     "root_candidates": ["~/bodega-intelligence", "~/-bodega-intelligence", "~/code/bodega-intelligence",
+                         "~/code/-bodega-intelligence", "~/Projects/bodega-intelligence", "~/Developer/bodega-intelligence",
+                         "~/Documents/bodega-intelligence", "~/Desktop/bodega-intelligence",
+                         "~/Documents/GitHub/-bodega-intelligence"]},
+    {"name": "icloud-la-nina", "kind": "icloud", "scope": "biz:la-nina", "root": "Bodega La Niña",
+     "root_candidates": ["Bodega La Niña", "Bodega La Nina"],
+     "scope_rules": [{"glob": "*/banco/*", "content": "metadata"}, {"glob": "*/horas personal/*", "scope": "private", "content": "metadata"}],
+     "path_entities": [{"regex": "/Gastos [^/]+/[^/]*Trimestre/(?P<supplier>[^/]+)/", "rel": "supplies", "to": "Bodega La Niña"}]},
+    {"name": "icloud-la-esquina", "kind": "icloud", "scope": "biz:la-esquina", "root": "Bodega La Esquina",
+     "root_candidates": ["Bodega La Esquina"],
+     "scope_rules": [{"glob": "*/banco/*", "content": "metadata"}, {"glob": "*/horas personal/*", "scope": "private", "content": "metadata"}],
+     "path_entities": [{"regex": "/Gastos [^/]+/[^/]*Trimestre/(?P<supplier>[^/]+)/", "rel": "supplies", "to": "Bodega La Esquina"}]},
+    {"name": "bodega-ingesta", "kind": "folder", "scope": "project:bodega-intelligence", "content": "metadata",
+     "root_candidates": ["~/Bodega Ingesta"]}
+  ],
+  "seed": "../seeds/bodega.jsonl"
+}

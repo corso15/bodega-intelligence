@@ -1,0 +1,6 @@
+#!/bin/sh
+# Lanzador de claude-brain. El instalador sustituye @APP@ por la ruta de la copia instalada.
+APP="@APP@"
+case "$APP" in @*) APP="$(cd "$(dirname "$0")/.." && pwd)";; esac
+PY="${BRAIN_PYTHON:-python3}"
+PYTHONPATH="$APP${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m claude_brain "$@"

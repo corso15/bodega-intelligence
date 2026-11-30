@@ -1,10 +1,18 @@
 #!/bin/sh
 # Instalador de claude-brain para macOS (también funciona en Linux).
-# Uso: ./install.sh [--hooks] [--permissions] [--perfil-bodega] [--mcp] [--cloud] [--sin-claude]
-#  --hooks          añade un hook SessionStart (1 línea de contexto + sync incremental en segundo plano)
+# Uso: ./install.sh [--hooks] [--permissions] [--perfil-bodega] [--mcp] [--autosync] [--cloud] [--sin-claude]
+#  --hooks          añade tres hooks de Claude Code:
+#                     SessionStart     pull del remoto + 1 línea de contexto + sync incremental en segundo plano
+#                     UserPromptSubmit inyecta hasta 3 recuerdos muy pertinentes (coincidencia estricta)
+#                     Stop             recuerda registrar lo verificado en turnos largos y envía la cola
+#                   (copia previa de settings.json en ~/.claude-brain/backups/claude-config/)
 #  --permissions    permite sin preguntar los comandos de lectura/guardado de `brain`
 #  --perfil-bodega  autoriza las fuentes de Bodega Intelligence que existan (iCloud, repo, Bodega Ingesta)
 #  --mcp            registra el servidor MCP `brain` para todas las sesiones (claude mcp add --scope user)
+#  --autosync       (macOS) LaunchAgent que ejecuta `brain sync` + `brain remote sync` al iniciar sesión y
+#                   cada 30 min, sin depender de Claude. Log: ~/.claude-brain/autosync.log.
+#                   Quitarlo: launchctl bootout gui/$(id -u)/com.claude-brain.autosync &&
+#                             rm ~/Library/LaunchAgents/com.claude-brain.autosync.plist
 #  --cloud          modo Claude Code Cloud: token inyectado por el proxy, hooks y permisos; URL y clave
 #                   publicable se leen en tiempo de ejecución de BRAIN_REMOTE_URL / BRAIN_REMOTE_KEY
 #  --sin-claude     no toca ~/.claude
@@ -13,7 +21,7 @@ set -eu
 SRC="$(cd "$(dirname "$0")" && pwd)"
 BRAIN_HOME="${BRAIN_HOME:-$HOME/.claude-brain}"
 PY="${BRAIN_PYTHON:-python3}"
-HOOKS=""; PERMS=""; PROFILE=""; CLAUDE=1; MCP=""; CLOUD=""
+HOOKS=""; PERMS=""; PROFILE=""; CLAUDE=1; MCP=""; CLOUD=""; AUTOSYNC=""
 for arg in "$@"; do
   case "$arg" in
     --hooks) HOOKS="--hooks";;
@@ -21,6 +29,7 @@ for arg in "$@"; do
     --perfil-bodega) PROFILE=1;;
     --sin-claude) CLAUDE=0;;
     --mcp) MCP=1;;
+    --autosync) AUTOSYNC=1;;
     --cloud) CLOUD=1; HOOKS="--hooks"; PERMS="--permissions"; PROFILE=1;;
     *) echo "Opción desconocida: $arg" >&2; exit 2;;
   esac
@@ -81,6 +90,40 @@ if [ -n "$MCP" ]; then
     claude mcp add --scope user brain -- "$BRAIN" mcp && echo "- MCP brain registrado para todas las sesiones"
   else
     echo "- Aviso: no se encuentra el CLI 'claude'; registra el MCP con: claude mcp add --scope user brain -- $BRAIN mcp"
+  fi
+fi
+if [ -n "$AUTOSYNC" ]; then
+  if [ "$(uname)" = "Darwin" ]; then
+    LABEL="com.claude-brain.autosync"
+    PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$PLIST.tmp" <<PLEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>date -u +%FT%TZ; "$BRAIN" sync --quiet; s=\$?; "$BRAIN" remote sync --quiet; r=\$?; echo "sync=\$s remote=\$r"</string>
+  </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>BRAIN_HOME</key><string>$BRAIN_HOME</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>1800</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$BRAIN_HOME/autosync.log</string>
+  <key>StandardErrorPath</key><string>$BRAIN_HOME/autosync.log</string>
+</dict></plist>
+PLEOF
+    mv "$PLIST.tmp" "$PLIST"
+    launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "- autosync activo (cada 30 min): $PLIST"
+  else
+    echo "- Aviso: --autosync solo está disponible en macOS (usa cron: */30 * * * * $BRAIN sync --quiet; $BRAIN remote sync --quiet)"
   fi
 fi
 "$BRAIN" check || true

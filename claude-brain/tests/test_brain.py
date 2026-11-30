@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -524,6 +525,27 @@ class TestEmbeddings(BrainTestCase):
         from claude_brain import search as se
         with self.assertRaises(RuntimeError):
             se.embed_texts({"embeddings": {"backend": "ollama", "url": "https://api.example.com"}}, ["x"])
+
+
+class TestClaudeMemoryIsolation(BrainTestCase):
+    def test_unconfigured_project_memory_is_not_shared(self):
+        """La memoria automática de un proyecto sin regla no puede acabar en 'shared' (visible desde todos)."""
+        self.setup_scopes()
+        other = os.path.join(self.fake_home, "otro-proyecto")
+        os.makedirs(os.path.join(other, ".git"))
+        enc = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(other))
+        self.write(os.path.join(".claude", "projects", enc, "memory", "m.md"), "Comisiones zanahoria afiliados",
+                   base=self.fake_home)
+        enc2 = re.sub(r"[^A-Za-z0-9]", "-", os.path.join(self.fake_home, "ya-no-existe"))
+        self.write(os.path.join(".claude", "projects", enc2, "memory", "m.md"), "Rabanito borrado",
+                   base=self.fake_home)
+        self.brain("sync")
+        out = self.brain("search", "zanahoria")
+        self.assertNotIn("Comisiones", out)
+        self.assertIn("project:otro-proyecto (1)", out)
+        self.assertNotIn("Rabanito", self.brain("search", "rabanito"))
+        os.chdir(other)
+        self.assertIn("Comisiones", self.brain("search", "zanahoria"))
 
 
 class TestPrivacy(unittest.TestCase):

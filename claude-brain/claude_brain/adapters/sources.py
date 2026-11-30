@@ -17,6 +17,34 @@ from .base import Adapter, Item, stable_hash
 from .folder import FolderAdapter
 
 
+def _decode_project_dir(encoded: str, limit: int = 4096) -> Optional[str]:
+    """Reconstruye la carpeta de un proyecto a partir del nombre que usa Claude Code en ~/.claude/projects
+    ('/' y '.' sustituidos por '-'). Prueba solo combinaciones que existen en disco; None si no hay una."""
+    parts = encoded.lstrip("-").split("-")
+    if not parts or not parts[0]:
+        return None
+    tries = [0]
+
+    def walk(base: str, i: int) -> Optional[str]:
+        if i == len(parts):
+            return base if os.path.isdir(base) else None
+        name = ""
+        for j in range(i, len(parts)):
+            tries[0] += 1
+            if tries[0] > limit:
+                return None
+            name = parts[j] if j == i else name + "-" + parts[j]
+            for cand in (name, "." + name) if j == i else (name,):
+                nxt = os.path.join(base, cand)
+                if os.path.isdir(nxt):
+                    found = walk(nxt, j + 1)
+                    if found:
+                        return found
+        return None
+
+    return walk(os.sep, 0)
+
+
 class ClaudeMemoryAdapter(Adapter):
     """Reutiliza las memorias existentes de Claude Code sin modificarlas.
 
@@ -61,7 +89,21 @@ class ClaudeMemoryAdapter(Adapter):
                 if (fnmatch.fnmatch(encoded, enc) or fnmatch.fnmatch(encoded, enc.rstrip("-") + "-*")) \
                         and len(enc) > best_len:
                     best, best_len = rule["scope"], len(enc)
-            return best
+            if best_len >= 0:
+                return best
+            # Sin regla: la memoria de un proyecto NUNCA va a 'shared' (sería visible desde todos los
+            # proyectos). Se intenta localizar la carpeta real para dar el mismo ámbito que `brain context`;
+            # si no, ámbito propio y confidencial derivado del nombre codificado.
+            real_dir = _decode_project_dir(encoded)
+            if real_dir:
+                scope = config_mod.scope_for_cwd(self.cfg, real_dir)
+                if scope != "shared":
+                    return scope
+            home_enc = re.sub(r"[^A-Za-z0-9]", "-", os.path.expanduser("~"))
+            name = encoded[len(home_enc):] if encoded.startswith(home_enc) else encoded
+            scope = "project:" + config_mod.slug(name.strip("-"))
+            config_mod.ensure_scope(self.cfg, scope, name.strip("-"), True)
+            return scope
         if path.startswith(claude + os.sep):
             return "shared"
         return config_mod.scope_for_cwd(self.cfg, os.path.dirname(path))

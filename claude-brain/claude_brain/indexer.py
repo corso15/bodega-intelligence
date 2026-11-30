@@ -153,6 +153,9 @@ def sync_source(conn: sqlite3.Connection, cfg: Dict[str, Any], source: Dict[str,
                     old_meta = json.loads(old["meta"] or "{}")
                     same = (old["size"] == item.size and old["mtime"] == item.mtime
                             and (item.version is None or old_meta.get("version") == item.version))
+                    if same and old["status"] == "active" and (item.scope or scope) != old["scope"]:
+                        same = False  # cambió la regla de ámbito: se reescribe para no dejarlo en el ámbito viejo
+                        stats.bump("rescoped")
                     if same and old["status"] == "active":
                         stats.bump("unchanged")
                         if not dry_run:

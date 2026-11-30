@@ -181,7 +181,7 @@ def _like_rows(conn, table, join_sql, where, params, terms, text_cols, cols, lim
 
 def search(conn: sqlite3.Connection, cfg: Dict[str, Any], query: str, scopes: List[str],
            types: Sequence[str] = ("doc", "fact", "entity"), limit: int = 8,
-           include_inactive: bool = False) -> List[Dict[str, Any]]:
+           include_inactive: bool = False, modes: Sequence[str] = ("and", "or")) -> List[Dict[str, Any]]:
     fused: Dict[tuple, Dict[str, Any]] = {}
     smarks = _marks(len(scopes))
 
@@ -193,7 +193,7 @@ def search(conn: sqlite3.Connection, cfg: Dict[str, Any], query: str, scopes: Li
         entry = fused.setdefault(key, dict(payload, score=0.0, weight=weight))
         entry["score"] += 1.0 / (RRF_K + rank + state["offset"])
 
-    for mode in ("and", "or"):
+    for mode in modes:
         state["mode"] = mode
         state["offset"] = 0 if mode == "and" else 30  # resultados parciales (OR) puntúan menos
         expr = fts_query(query, cfg, mode)
@@ -212,7 +212,7 @@ def search(conn: sqlite3.Connection, cfg: Dict[str, Any], query: str, scopes: Li
                 add(("doc", r["id"]), rank, {"type": "doc", **dict(r)}, 1.0 * _recency(r["doc_date"]))
         if "fact" in types:
             where = "f.scope IN (%s)" % smarks + ("" if include_inactive else " AND f.status='active'")
-            cols = "f.id, f.uid, f.kind, f.text, f.scope, f.source, f.source_date, f.recorded_at, f.confidence, f.provisional, f.status"
+            cols = "f.id, f.uid, f.kind, f.text, f.scope, f.source, f.source_date, f.recorded_at, f.confidence, f.provisional, f.status, f.origin"
             rows = _fts_rows(conn, "fts_facts", "facts f ON f.id=fts_facts.rowid", where, list(scopes), expr,
                              "bm25(fts_facts)", cols, 60) or \
                 _like_rows(conn, "fts_facts", "facts f ON f.id=fts_facts.rowid", where, list(scopes), terms,
@@ -282,7 +282,7 @@ def _short(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def format_hit(h: Dict[str, Any]) -> str:
+def format_hit(h: Dict[str, Any], me: Optional[str] = None) -> str:
     if h["type"] == "doc":
         flags = []
         if h.get("status") != "active":
@@ -297,6 +297,8 @@ def format_hit(h: Dict[str, Any]) -> str:
                                              extra, (" — " + snip) if snip else "", h["uri"])
     if h["type"] == "fact":
         prov = " PROVISIONAL" if h.get("provisional") else ""
+        if h.get("origin") and me and h["origin"] != me:
+            prov += " ·desde %s" % str(h["origin"]).split(":")[0]  # procedencia: otro equipo/entorno
         st = "" if h.get("status") == "active" else " (%s)" % h["status"]
         date = h.get("source_date") or (h.get("recorded_at") or "")[:10]
         return "F%s [%s] %s %s c=%.2f%s%s — %s (fuente: %s)" % (

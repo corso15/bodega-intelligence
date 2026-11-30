@@ -65,6 +65,12 @@ def remove_block(text: str) -> str:
     return (pre + ("\n\n" if pre and post else "\n" if pre else "") + post) if (pre or post) else ""
 
 
+def _is_brain_hook(command: str, sub: str = "") -> bool:
+    parts = command.split()
+    return len(parts) >= 3 and parts[-2] == "hook" and os.path.basename(parts[-3]) == "brain" \
+        and (not sub or parts[-1] == sub)
+
+
 def install(claude_dir: str, brain_home: str, brain_cmd: str, hooks: bool = False,
             permissions: bool = False) -> list:
     done = []
@@ -97,20 +103,23 @@ def install(claude_dir: str, brain_home: str, brain_cmd: str, hooks: bool = Fals
         if hooks:
             # Ruta absoluta: los hooks no siempre heredan el PATH de la terminal.
             launcher = os.path.join(brain_home, "bin", "brain")
-            cmd = "%s hook session-start" % (launcher if os.path.exists(launcher) else brain_cmd)
-            groups = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
-            present = False
-            for g in groups:
-                for h in g.get("hooks", []):
-                    if "hook session-start" in h.get("command", "") and "brain" in h.get("command", ""):
-                        present = True
-                        if h["command"] != cmd:  # actualiza instalaciones anteriores
-                            h["command"] = cmd
-                            changed = True
-            if not present:
-                groups.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
-                changed = True
-                done.append("hook SessionStart añadido")
+            base = launcher if os.path.exists(launcher) else brain_cmd
+            wanted = {"SessionStart": ("session-start", 15), "UserPromptSubmit": ("prompt", 5), "Stop": ("stop", 10)}
+            for event, (sub, timeout) in wanted.items():
+                cmd = "%s hook %s" % (base, sub)
+                groups = settings.setdefault("hooks", {}).setdefault(event, [])
+                present = False
+                for g in groups:
+                    for h in g.get("hooks", []):
+                        if _is_brain_hook(h.get("command", ""), sub):
+                            present = True
+                            if h["command"] != cmd:  # actualiza instalaciones anteriores
+                                h["command"] = cmd
+                                changed = True
+                if not present:
+                    groups.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": timeout}]})
+                    changed = True
+            done.append("hooks SessionStart/UserPromptSubmit/Stop de brain al día")
         if permissions:
             allow = settings.setdefault("permissions", {}).setdefault("allow", [])
             for sub in ("search", "get", "brief", "context", "related", "remember", "status", "verify"):
@@ -152,14 +161,15 @@ def uninstall(claude_dir: str, brain_home: str, brain_cmd: str) -> list:
         with open(settings_path, encoding="utf-8") as fh:
             settings = json.load(fh)
         before = json.dumps(settings, sort_keys=True)
-        groups = settings.get("hooks", {}).get("SessionStart", [])
-        for g in groups:
-            g["hooks"] = [h for h in g.get("hooks", []) if "hook session-start" not in h.get("command", "")
-                          or "brain" not in h.get("command", "")]
-        if "hooks" in settings and "SessionStart" in settings["hooks"]:
-            settings["hooks"]["SessionStart"] = [g for g in groups if g.get("hooks")]
-            if not settings["hooks"]["SessionStart"]:
-                del settings["hooks"]["SessionStart"]
+        for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+            groups = settings.get("hooks", {}).get(event)
+            if groups is None:
+                continue
+            for g in groups:
+                g["hooks"] = [h for h in g.get("hooks", []) if not _is_brain_hook(h.get("command", ""))]
+            settings["hooks"][event] = [g for g in groups if g.get("hooks")]
+            if not settings["hooks"][event]:
+                del settings["hooks"][event]
         allow = settings.get("permissions", {}).get("allow")
         if allow is not None:
             settings["permissions"]["allow"] = [r for r in allow if not (r.startswith("Bash(brain ")

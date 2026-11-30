@@ -368,7 +368,8 @@ class TestClaudeIntegration(BrainTestCase):
         claude = os.path.join(self.fake_home, ".claude")
         self.write("CLAUDE.md", "Preferencia global: commits en español", base=claude)
         self.setup_scopes()
-        enc = self.proj.replace("/", "-").replace(".", "-")
+        import re
+        enc = re.sub(r"[^A-Za-z0-9]", "-", self.proj)  # codificación de Claude Code
         self.write(os.path.join("projects", enc, "memory", "notas.md"), "El proyecto A usa pnpm", base=claude)
         self.write("CLAUDE.md", "Reglas del proyecto A: cifras con local y periodo", base=self.proj)
         cfg = config.load_config(self.home)
@@ -381,6 +382,37 @@ class TestClaudeIntegration(BrainTestCase):
         self.assertEqual(rows[os.path.join(self.proj, "CLAUDE.md")], "project:a")
         self.assertEqual(rows[os.path.join(claude, "projects", enc, "memory", "notas.md")], "project:a")
         self.assertIn("pnpm", self.brain("search", "pnpm"))
+
+    def test_prompt_recall_and_stop_reminder(self):
+        self.setup_scopes()
+        self.brain("remember", "Las conservas se cuentan en latas, nunca en cajas", "--kind", "decision", "--source", "usuario")
+        self.brain("remember", "El pan llega a las ocho", "--source", "usuario")
+        old = sys.stdin
+        try:
+            sys.stdin = io.StringIO(json.dumps({"prompt": "Prepara el recuento de conservas en latas del almacén"}))
+            out = self.brain("hook", "prompt", stdout_only=True)
+            self.assertIn("latas", out)
+            self.assertNotIn("pan", out)
+            sys.stdin = io.StringIO(json.dumps({"prompt": "hola"}))
+            self.assertEqual(self.brain("hook", "prompt", stdout_only=True), "")
+            tr = os.path.join(self.tmp, "t.jsonl")
+            with open(tr, "w") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"content": "arregla el bug"}}) + "\n")
+                for i in range(9):
+                    name = "Edit" if i == 0 else "Bash"
+                    fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "name": name, "input": {"command": "ls"}}]}}) + "\n")
+            sys.stdin = io.StringIO(json.dumps({"transcript_path": tr, "stop_hook_active": False}))
+            self.assertIn('"decision": "block"', self.brain("hook", "stop", stdout_only=True))
+            sys.stdin = io.StringIO(json.dumps({"transcript_path": tr, "stop_hook_active": True}))
+            self.assertEqual(self.brain("hook", "stop", stdout_only=True), "")  # nunca en bucle
+            with open(tr, "a") as fh:
+                fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "input": {"command": "brain remember 'x' --source y"}}]}}) + "\n")
+            sys.stdin = io.StringIO(json.dumps({"transcript_path": tr, "stop_hook_active": False}))
+            self.assertEqual(self.brain("hook", "stop", stdout_only=True), "")
+        finally:
+            sys.stdin = old
 
     def test_session_hook_is_one_line(self):
         self.setup_scopes()

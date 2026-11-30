@@ -86,8 +86,31 @@ def ensure_scope(cfg: Dict[str, Any], name: str, title: str = "", confidential: 
     cfg["scopes"].setdefault(name, {"title": title or name, "confidential": confidential, "reads": []})
 
 
+def slug(text: str) -> str:
+    import re
+    import unicodedata
+    t = unicodedata.normalize("NFKD", text.lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9._-]+", "-", t).strip("-")[:60] or "proyecto"
+
+
+def git_root(path: str) -> Optional[str]:
+    path = os.path.realpath(path)
+    while True:
+        if os.path.exists(os.path.join(path, ".git")):
+            return path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
 def scope_for_cwd(cfg: Dict[str, Any], cwd: Optional[str] = None) -> str:
-    """Ámbito de la carpeta de trabajo actual. Sin coincidencia -> 'shared'."""
+    """Ámbito de la carpeta de trabajo actual.
+
+    Sin regla: si está dentro de un repo Git, ámbito propio y confidencial `project:<repo>` (proyectos
+    futuros separados por defecto); si no, 'shared'.
+    """
     cwd = os.path.realpath(cwd or os.getcwd())
     best, best_len = "shared", -1
     for rule in cfg.get("projects", []):
@@ -95,6 +118,11 @@ def scope_for_cwd(cfg: Dict[str, Any], cwd: Optional[str] = None) -> str:
         candidates = [pattern, pattern.rstrip("/") + "/*"]
         if any(fnmatch.fnmatch(cwd, p) for p in candidates) and len(pattern) > best_len:
             best, best_len = rule["scope"], len(pattern)
+    if best_len < 0 and cfg.get("auto_project_scopes", True):
+        root = git_root(cwd)
+        if root and root != os.path.expanduser("~"):
+            best = "project:" + slug(os.path.basename(root).lstrip("-"))
+            ensure_scope(cfg, best, os.path.basename(root), True)
     return best
 
 

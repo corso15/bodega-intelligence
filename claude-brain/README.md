@@ -81,6 +81,50 @@ nueva desde el diario) · `brain backup` · `brain restore <copia>` (guarda ante
 posteriores) · `brain rebuild` · `brain export`/`import` (JSONL portátil) · `brain purge F<n> --yes` (borrado
 definitivo de un dato sensible del índice, del diario y de las copias).
 
+## Memoria compartida local ↔ Cloud (v2)
+
+```
+ Mac (Claude Code local)                         Claude Code Cloud (contenedor efímero)
+ ~/.claude-brain  caché + diario                 /root/.claude-brain  caché + diario de la sesión
+ token en remote.token (0600)                    token como secreto de red: el proxy añade x-brain-token
+        │  push/pull incremental (HTTPS)                 │
+        └──────────────► Supabase DEDICADO ◄─────────────┘
+                         brain.events (inmutable) · brain.facts (proyección) · RPC brain_*
+```
+
+- **Qué se comparte**: solo eventos de memoria (recuerdos, correcciones, entidades, relaciones) con
+  `event_id` (SHA-256 canónico), procedencia (`origin` = equipo/entorno, cliente, fecha UTC) y ámbito.
+  Los documentos indexados se quedan en cada equipo. `private` nunca sale del equipo (cliente) ni se admite
+  en el servidor.
+- **Servidor** (`remote/schema.sql`, idempotente): tablas sin acceso directo (RLS sin políticas, `anon` sin
+  permisos); todo pasa por funciones `brain_whoami/enroll/push/pull/search` con un token por cliente cuyo
+  SHA-256 es lo único guardado. Permisos de lectura/escritura por ámbito y por cliente, con comodín
+  (`project:*` = proyectos futuros). Rechaza secretos también en el servidor. Diario inmutable por trigger.
+- **Altas sin compartir secretos**: el administrador crea un código de un solo uso con sus ámbitos
+  (`brain.create_enrollment`); el equipo se da de alta con `brain remote enroll --code …` y genera su
+  token localmente. En Cloud el token lo inyecta el proxy: la sesión nunca ve su valor.
+- **Sincronización**: `brain remote push|pull|sync` incremental (cursor de diario y de `seq`), lotes de 200,
+  idempotente. **Deduplicación determinista**: recuerdos idénticos del mismo ámbito → gana el más antiguo
+  (instante UTC, uid), igual en cliente y servidor, así todos convergen. **Conflictos**: correcciones
+  concurrentes del mismo recuerdo → `brain conflicts` / `brain resolve F<n>` (la resolución también se
+  sincroniza). Retirar gana a reconfirmar.
+- **Sin conexión**: lectura desde la caché local (solo ámbitos que el token puede leer); los cambios quedan
+  en cola y se envían al volver la conexión. `brain rebuild` reconstruye la caché desde el diario.
+- **Hooks** (`--hooks`): `SessionStart` hace pull y muestra una línea; `UserPromptSubmit` inyecta hasta 3
+  recuerdos muy pertinentes (coincidencia estricta); `Stop` recuerda registrar lo verificado una vez en turnos
+  largos con cambios y envía la cola en segundo plano.
+- **MCP**: `brain mcp` (stdio) con `memory_search/get/brief/remember/related/sync`; `./install.sh --mcp`
+  lo registra para todas las sesiones locales.
+- **Proyectos**: `brain projects detect` lista los proyectos que Claude Code conoce y los repos Git;
+  `brain projects connect <ruta>` los conecta en solo lectura. Un repo sin configurar recibe su propio
+  ámbito confidencial `project:<repo>`.
+- **Cloud**: `cloud/setup-script.sh` (script del entorno) clona este repo público e instala `--cloud`;
+  variables del entorno `BRAIN_REMOTE_URL` y `BRAIN_REMOTE_KEY` (clave publicable) y secreto de red
+  `x-brain-token` para el host del proyecto.
+
+Pruebas: `tests/test_remote.py` usa un Postgres real con el mismo `schema.sql` y una pasarela que imita
+PostgREST y el proxy de Cloud (`BRAIN_TEST_PG`).
+
 ## Pruebas
 
 ```sh

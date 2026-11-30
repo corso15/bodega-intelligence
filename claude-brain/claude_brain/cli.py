@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import os
 import shutil
@@ -195,9 +196,9 @@ def cmd_sync(ctx: Ctx, a) -> int:
     return 1 if bad else 0
 
 
-def _print_hits(hits) -> None:
+def _print_hits(hits, me=None) -> None:
     for h in hits:
-        _out(se.format_hit(h))
+        _out(se.format_hit(h, me))
 
 
 def cmd_search(ctx: Ctx, a) -> int:
@@ -213,7 +214,7 @@ def cmd_search(ctx: Ctx, a) -> int:
         return 0
     if not hits:
         _out("Sin resultados en %s." % ", ".join(scopes))
-    _print_hits(hits)
+    _print_hits(hits, memory.device_id(ctx.home))
     others = se.other_scope_counts(ctx.conn, ctx.cfg, a.query, scopes)
     if others:
         _out("· También hay coincidencias en ámbitos no consultados: %s. Son confidenciales: pide permiso antes de "
@@ -670,28 +671,232 @@ def cmd_install_claude(ctx: Ctx, a) -> int:
     return 0
 
 
+def _hook_input() -> dict:
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        data = sys.stdin.read()
+        return json.loads(data) if data.strip() else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _spawn(args: List[str]) -> None:
+    with open(os.path.join(ctx_home(), "sync.log"), "a") as logf:
+        subprocess.Popen([sys.executable, "-m", "claude_brain"] + args, stdout=logf, stderr=logf,
+                         stdin=subprocess.DEVNULL, start_new_session=True,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def ctx_home() -> str:
+    return cf.brain_home()
+
+
+def _hook_session_start(ctx: Ctx) -> None:
+    from . import remote
+    scope = ctx.context_scope()
+    remote_note = ""
+    if remote.configured(ctx.cfg):
+        try:
+            st = remote.pull(ctx.conn, ctx.home, ctx.cfg)
+            remote_note = " · remoto: +%d" % st["applied"]
+        except remote.Offline:
+            remote_note = " · remoto sin conexión: caché local"
+        except remote.RemoteError as exc:
+            remote_note = " · remoto: %s" % str(exc)[:80]
+        n = remote.pending(ctx.home, ctx.cfg)
+        if n:
+            remote_note += " (%d pendientes de enviar)" % n
+            _spawn(["remote", "push", "--quiet"])
+    scopes = cf.readable_scopes(ctx.cfg, scope)
+    m = ",".join("?" * len(scopes))
+    nf = ctx.conn.execute("SELECT count(*) FROM facts WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
+    nd = ctx.conn.execute("SELECT count(*) FROM documents WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
+    nc = len(memory.conflicts(ctx.conn, scopes))
+    _out("claude-brain: ámbito %s · %d recuerdos · %d documentos%s%s. Consulta con `brain search`/`brain brief` "
+         "cuando sea relevante." % (scope, nf, nd, remote_note, (" · %d conflictos (`brain conflicts`)" % nc) if nc else ""))
+    last = ctx.conn.execute("SELECT max(started_at) FROM sync_runs").fetchone()[0]
+    hours = float(ctx.cfg.get("hook_sync_hours", 6))
+    stale = not last or (time.time() - dbm.to_epoch(last)) > hours * 3600
+    if stale and any(s.get("enabled", True) for s in ctx.cfg.get("sources", [])):
+        _spawn(["sync", "--quiet"])
+
+
+def _hook_prompt(ctx: Ctx, data: dict) -> None:
+    """UserPromptSubmit: inyecta como mucho 3 recuerdos muy pertinentes (coincidencia estricta)."""
+    prompt = (data.get("prompt") or "")[:2000]
+    terms = se.terms_of(prompt)
+    if len(terms) < 2 or not ctx.cfg.get("hooks", {}).get("prompt_recall", True):
+        return
+    scopes = cf.readable_scopes(ctx.cfg, ctx.context_scope())
+    hits = []
+    # Pasada estricta por pares de términos significativos: evita inyectar ruido.
+    strong = [t for t in terms if len(t) >= 4][:8]
+    seen = set()
+    for i in range(len(strong)):
+        for j in range(i + 1, len(strong)):
+            for h in se.search(ctx.conn, ctx.cfg, "%s %s" % (strong[i], strong[j]), scopes, types=("fact",),
+                               limit=2, modes=("and",)):
+                if h["id"] not in seen:
+                    seen.add(h["id"])
+                    hits.append(h)
+            if len(hits) >= 3:
+                break
+        if len(hits) >= 3:
+            break
+    if hits:
+        _out("Memoria relevante (claude-brain; verificar con el original antes de usar cifras):")
+        for h in hits[:3]:
+            _out(se.format_hit(h)[:260])
+
+
+def _hook_stop(ctx: Ctx, data: dict) -> None:
+    """Stop: recuerda registrar lo verificado (una sola vez por turno largo) y envía la cola."""
+    from . import remote
+    cfgh = ctx.cfg.get("hooks", {})
+    if not data.get("stop_hook_active") and cfgh.get("stop_reminder", True):
+        tools, remembered, changed = _turn_activity(data.get("transcript_path"))
+        if tools >= int(cfgh.get("stop_min_tools", 8)) and changed and not remembered:
+            print(json.dumps({"decision": "block", "reason": (
+                "claude-brain: antes de terminar, si en esta tarea se han VERIFICADO decisiones, correcciones, "
+                "hechos o preferencias duraderos, regístralos con `brain remember` (una línea, fuente, fecha, "
+                "confianza; nada sensible). Si no hay nada nuevo y verificable, termina sin más.")}))
+            return
+    if remote.configured(ctx.cfg) and remote.pending(ctx.home, ctx.cfg):
+        _spawn(["remote", "push", "--quiet"])
+
+
+def _turn_activity(path) -> tuple:
+    """(nº de herramientas, ¿se guardó memoria?, ¿hubo cambios?) desde el último mensaje del usuario."""
+    tools, remembered, changed = 0, False, False
+    if not path or not os.path.exists(path):
+        return tools, remembered, changed
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()[-400:]
+    except OSError:
+        return tools, remembered, changed
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        msg = rec.get("message") or {}
+        content = msg.get("content")
+        if rec.get("type") == "user" and isinstance(content, str):
+            tools, remembered, changed = 0, False, False  # nuevo turno del usuario
+            continue
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "tool_use":
+                    tools += 1
+                    blob = json.dumps(part.get("input", {}), ensure_ascii=False)
+                    if "brain remember" in blob or part.get("name", "").endswith("memory_remember"):
+                        remembered = True
+                    if part.get("name") in ("Edit", "Write", "NotebookEdit") or "git commit" in blob:
+                        changed = True
+    return tools, remembered, changed
+
+
 def cmd_hook(ctx: Ctx, a) -> int:
-    """SessionStart: una sola línea de contexto + sincronización en segundo plano si toca."""
+    """Hooks de Claude Code. Nunca bloquean la sesión por un error propio."""
     try:
         if not os.path.exists(dbm.db_path(ctx.home)):
             return 0
-        scope = ctx.context_scope()
-        scopes = cf.readable_scopes(ctx.cfg, scope)
-        m = ",".join("?" * len(scopes))
-        nf = ctx.conn.execute("SELECT count(*) FROM facts WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
-        nd = ctx.conn.execute("SELECT count(*) FROM documents WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
-        _out("claude-brain: ámbito %s · %d recuerdos · %d documentos. Consulta con `brain search`/`brain brief` cuando sea relevante." % (scope, nf, nd))
-        last = ctx.conn.execute("SELECT max(started_at) FROM sync_runs").fetchone()[0]
-        hours = float(ctx.cfg.get("hook_sync_hours", 6))
-        stale = not last or (time.time() - time.mktime(time.strptime(last, "%Y-%m-%dT%H:%M:%S"))) > hours * 3600
-        if stale and ctx.cfg.get("sources"):
-            logf = open(os.path.join(ctx.home, "sync.log"), "a")
-            subprocess.Popen([sys.executable, "-m", "claude_brain", "sync", "--quiet"], stdout=logf, stderr=logf,
-                             stdin=subprocess.DEVNULL, start_new_session=True,
-                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if a.event == "session-start":
+            _hook_session_start(ctx)
+        elif a.event == "prompt":
+            _hook_prompt(ctx, _hook_input())
+        elif a.event == "stop":
+            _hook_stop(ctx, _hook_input())
     except Exception:
-        return 0  # un hook nunca debe bloquear la sesión
+        return 0
     return 0
+
+
+def cmd_remote(ctx: Ctx, a) -> int:
+    from . import remote
+    log = (lambda m: None) if getattr(a, "quiet", False) else _out
+    if a.action == "configure":
+        r = dict(ctx.cfg.get("remote") or {})
+        for key in ("url", "key", "token"):
+            if getattr(a, key, None):
+                r[key] = getattr(a, key).rstrip("/") if key == "url" else getattr(a, key)
+        if a.exclude_scope:
+            r["exclude_scopes"] = a.exclude_scope
+        if r.get("key", "").startswith("sb_secret") or "service_role" in r.get("key", ""):
+            _err("Esa es una clave secreta de servicio: no se guarda. Usa la clave publicable (sb_publishable_…).")
+            return EXIT_REFUSED
+        ctx.cfg["remote"] = r
+        cf.save_config(ctx.cfg, ctx.home)
+        _out("Remoto configurado: %s (token: %s)" % (r.get("url"), r.get("token", "file")))
+        return 0
+    try:
+        if a.action == "enroll":
+            res = remote.enroll(ctx.home, ctx.cfg, a.code)
+            _out("Alta correcta: cliente %s · lee %s · escribe %s" % (res["client"], ", ".join(res["read_scopes"]),
+                                                                     ", ".join(res["write_scopes"])))
+        elif a.action == "status":
+            st = remote.load_state(ctx.home)
+            who = remote.rpc(ctx.home, ctx.cfg, "brain_whoami", {})
+            _out("Cliente %s · lee %s · escribe %s" % (who["client"], ", ".join(who["read_scopes"]), ", ".join(who["write_scopes"])))
+            _out("Equipo %s · cursor %s/%s · pendientes %d · rechazados %d" % (
+                memory.device_id(ctx.home), st.get("pull_seq", 0), who["head"], remote.pending(ctx.home, ctx.cfg),
+                len(st.get("rejected", {}))))
+        elif a.action in ("push", "pull", "sync"):
+            with dbm.file_lock(ctx.home + "/remote"):
+                fn = {"push": remote.push, "pull": remote.pull, "sync": remote.sync}[a.action]
+                res = fn(ctx.conn, ctx.home, ctx.cfg)
+            log(json.dumps(res, ensure_ascii=False))
+        elif a.action == "search":
+            hits = remote.rpc(ctx.home, ctx.cfg, "brain_search", {"q": a.query, "lim": a.n})
+            for h in hits:
+                _out("R[%s] %s %s c=%.2f%s — %s (fuente: %s · %s)" % (
+                    h["scope"], h["kind"], h.get("source_date") or "", h["confidence"],
+                    " PROVISIONAL" if h.get("provisional") else "", h["text"][:220], h["source"][:80], h["origin"]))
+            if not hits:
+                _out("Sin resultados remotos.")
+    except remote.Offline as exc:
+        _err("%s Se trabaja con la caché local; los cambios se enviarán después (%d pendientes)." % (
+            exc, remote.pending(ctx.home, ctx.cfg)))
+        return 0 if getattr(a, "quiet", False) else 4
+    except (remote.RemoteError, RuntimeError) as exc:
+        _err(str(exc))
+        return 1
+    return 0
+
+
+def cmd_conflicts(ctx: Ctx, a) -> int:
+    scopes = cf.readable_scopes(ctx.cfg, ctx.context_scope())
+    groups = memory.conflicts(ctx.conn, scopes)
+    if not groups:
+        _out("Sin conflictos.")
+    for g in groups:
+        _out("Corrigen a la vez a %s:" % g[0]["supersedes"])
+        for r in g:
+            _out("  " + se.format_hit(dict(r, type="fact")) + " · origen %s" % (r["origin"] or "?"))
+        _out("  → resuelve con `brain resolve F<elegido>`")
+    return 0
+
+
+def cmd_resolve(ctx: Ctx, a) -> int:
+    try:
+        keep = memory.resolve_fact(ctx.conn, a.id)
+        _check_scope_access(ctx, keep["scope"], a.allow_cross)
+        rivals = ctx.conn.execute("SELECT uid, id FROM facts WHERE supersedes=? AND status='active' AND uid<>?",
+                                  (keep["supersedes"], keep["uid"])).fetchall() if keep["supersedes"] else []
+        for r in rivals:
+            memory.forget(ctx.conn, ctx.home, r["uid"], "conflicto resuelto a favor de F%s" % keep["id"])
+    except (memory.MemoryError_, PermissionError) as exc:
+        _err(str(exc))
+        return EXIT_REFUSED
+    _out("Conflicto resuelto: se mantiene F%s, retirados %d." % (keep["id"], len(rivals)) if rivals else "No había conflicto.")
+    return 0
+
+
+def cmd_mcp(ctx: Ctx, a) -> int:
+    from . import mcp_server
+    return mcp_server.serve()
 
 
 def cmd_profile(ctx: Ctx, a) -> int:
@@ -746,13 +951,85 @@ def cmd_profile(ctx: Ctx, a) -> int:
     cf.save_config(cfg, ctx.home)
     for src in cfg["sources"]:
         indexer.register_source(ctx.conn, src)
-    if prof.get("seed"):
+    if prof.get("seed") and not a.no_seed:
         seed = prof["seed"]
         if not os.path.isabs(seed):
             seed = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(a.file))), seed)
         if os.path.exists(seed):
             cmd_import(ctx, argparse.Namespace(file=seed))
     _out("Perfil aplicado. Siguiente paso: `brain sync --dry-run` y luego `brain sync`.")
+    return 0
+
+
+def _known_projects() -> List[str]:
+    """Proyectos que Claude Code ya conoce (~/.claude.json y ~/.claude/projects) y repos Git habituales."""
+    home = os.path.expanduser("~")
+    found = []
+    try:
+        with open(os.path.join(home, ".claude.json"), encoding="utf-8") as fh:
+            found += list((json.load(fh).get("projects") or {}).keys())
+    except (OSError, ValueError):
+        pass
+    proj_dir = os.path.join(home, ".claude", "projects")
+    if os.path.isdir(proj_dir):
+        for enc in os.listdir(proj_dir):
+            # La codificación sustituye '/' y '.' por '-': se prueba contra carpetas reales.
+            for base in (home, "/home/user", "/Users"):
+                if not os.path.isdir(base):
+                    continue
+                for root, dirs, _ in os.walk(base):
+                    depth = root[len(base):].count(os.sep)
+                    if depth >= 3:
+                        dirs[:] = []
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "Library")]
+                    if re.sub(r"[^A-Za-z0-9]", "-", root) == enc:
+                        found.append(root)
+                        dirs[:] = []
+    for base in ("code", "Projects", "Developer", "src", "Documents/GitHub", ""):
+        b = os.path.join(home, base)
+        if os.path.isdir(b):
+            for d in sorted(os.listdir(b))[:300]:
+                if os.path.isdir(os.path.join(b, d, ".git")):
+                    found.append(os.path.join(b, d))
+    out = []
+    for p in found:
+        p = os.path.realpath(p)
+        if os.path.isdir(p) and p not in out and p != home:
+            out.append(p)
+    return out
+
+
+def cmd_projects(ctx: Ctx, a) -> int:
+    """Detecta proyectos (no modifica nada en ellos) y conecta los autorizados."""
+    if a.action == "detect":
+        for p in _known_projects():
+            scope = cf.scope_for_cwd(ctx.cfg, p)
+            connected = any(s.get("root") == p for s in ctx.cfg["sources"])
+            _out("%s %s → %s%s" % ("✓" if connected else "·", p, scope,
+                                   "" if connected else "  (brain projects connect %r)" % p))
+        return 0
+    path = os.path.realpath(os.path.expanduser(a.path))
+    if not os.path.isdir(path):
+        _err("No existe: %s" % path)
+        return EXIT_USAGE
+    scope = a.scope or "project:" + cf.slug(os.path.basename(path))
+    cf.ensure_scope(ctx.cfg, scope, os.path.basename(path), True)
+    if a.reads:
+        rd = ctx.cfg["scopes"][scope].setdefault("reads", [])
+        rd += [r for r in a.reads if r not in rd]
+    ctx.cfg["projects"] = [p for p in ctx.cfg.get("projects", []) if p["match"] != path] + [{"match": path, "scope": scope}]
+    mem = cf.find_source(ctx.cfg, "claude-memory")
+    if mem is not None and path not in mem.setdefault("roots", []):
+        mem["roots"].append(path)
+    kind = "git" if os.path.isdir(os.path.join(path, ".git")) else "folder"
+    name = "%s:%s" % (kind, os.path.basename(path))
+    if not cf.find_source(ctx.cfg, name):
+        src = {"name": name, "kind": kind, "root": path, "scope": scope, "enabled": True,
+               "authorized_at": dbm.now_iso(), "content": "excerpt"}
+        ctx.cfg["sources"].append(src)
+        indexer.register_source(ctx.conn, src)
+    cf.save_config(ctx.cfg, ctx.home)
+    _out("Proyecto conectado (solo lectura): %s → %s · fuente %s. `brain sync --source %s`" % (path, scope, name, name))
     return 0
 
 
@@ -927,12 +1204,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--permissions", action="store_true")
     sp.add_argument("--uninstall", action="store_true")
     sp = add("hook", cmd_hook, "uso interno de hooks")
-    sp.add_argument("event", choices=["session-start"])
+    sp.add_argument("event", choices=["session-start", "prompt", "stop"])
+    sp = add("remote", cmd_remote, "almacén remoto compartido")
+    sp.add_argument("action", choices=["configure", "enroll", "status", "push", "pull", "sync", "search"])
+    sp.add_argument("query", nargs="?")
+    sp.add_argument("--url")
+    sp.add_argument("--key", help="clave PUBLICABLE del proyecto (nunca la de servicio)")
+    sp.add_argument("--token", choices=["file", "env", "proxy"])
+    sp.add_argument("--exclude-scope", action="append")
+    sp.add_argument("--code", help="código de alta de un solo uso")
+    sp.add_argument("-n", type=int, default=8)
+    sp.add_argument("--quiet", action="store_true")
+    add("conflicts", cmd_conflicts, "correcciones concurrentes pendientes")
+    sp = add("resolve", cmd_resolve, "resuelve un conflicto a favor de F<n>")
+    sp.add_argument("id")
+    sp.add_argument("--allow-cross", action="store_true")
+    add("mcp", cmd_mcp, "servidor MCP por stdio")
     add("suggest-sources", cmd_suggest, "propone fuentes (no añade nada)")
+    sp = add("projects", cmd_projects, "detecta y conecta proyectos")
+    sp.add_argument("action", choices=["detect", "connect"])
+    sp.add_argument("path", nargs="?")
+    sp.add_argument("--scope")
+    sp.add_argument("--reads", action="append")
     sp = add("profile", cmd_profile, "aplica un perfil JSON de ámbitos y fuentes")
     sp.add_argument("action", choices=["apply"])
     sp.add_argument("file")
     sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--no-seed", action="store_true", help="no importa la semilla (sesiones Cloud: llega del remoto)")
     return p
 
 
@@ -943,7 +1241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return EXIT_USAGE
     ctx = Ctx()
-    if a.cmd not in ("init", "hook", "install-claude") and not os.path.exists(cf.config_path(ctx.home)):
+    if a.cmd not in ("init", "hook", "install-claude", "mcp") and not os.path.exists(cf.config_path(ctx.home)):
         cmd_init(ctx, a)
     try:
         return int(a.fn(ctx, a) or 0)

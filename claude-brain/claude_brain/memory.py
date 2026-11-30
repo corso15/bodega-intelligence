@@ -54,20 +54,75 @@ def similarity(a: str, b: str) -> float:
     return len(ta & tb) / float(len(ta | tb) or 1)
 
 
+# ---------------------------------------------------------------- procedencia
+
+def device_id(home: str) -> str:
+    """Identificador estable de este equipo/instalación (procedencia de los eventos)."""
+    path = os.path.join(home, "device.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)["device_id"]
+    except (OSError, ValueError, KeyError):
+        pass
+    import platform
+    kind = os.environ.get("BRAIN_DEVICE_KIND") or (
+        "cloud" if os.environ.get("CLAUDE_CODE_REMOTE") or os.path.exists("/root/.ccr") else "local")
+    host = re.sub(r"[^a-z0-9]+", "-", platform.node().lower()).strip("-")[:24] or "host"
+    dev = "%s:%s:%s" % (kind, host, uuid.uuid4().hex[:6])
+    os.makedirs(home, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"device_id": dev, "created_at": dbm.utc_iso()}, fh)
+    os.chmod(path, 0o600)
+    return dev
+
+
+def event_id(ev: Dict[str, Any]) -> str:
+    """Huella canónica del evento (idempotencia y deduplicación entre equipos)."""
+    body = {k: v for k, v in ev.items() if k not in ("event_id", "seq", "client")}
+    return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                          .encode("utf-8")).hexdigest()
+
+
+def _merge_duplicates(conn: sqlite3.Connection, scope: str, h: str, at: str) -> None:
+    """Entre recuerdos activos idénticos del mismo ámbito gana el más antiguo (instante, uid).
+
+    Regla determinista e idéntica a la del servidor: todos los equipos convergen al mismo resultado
+    sea cual sea el orden de llegada de los eventos.
+    """
+    rows = conn.execute("SELECT uid, recorded_at FROM facts WHERE scope=? AND hash=? AND status='active'",
+                        (scope, h)).fetchall()
+    if len(rows) < 2:
+        return
+    keep = min(rows, key=lambda r: (dbm.to_epoch(r["recorded_at"]), r["uid"]))["uid"]
+    for r in rows:
+        if r["uid"] != keep:
+            conn.execute("UPDATE facts SET status='merged' WHERE uid=?", (r["uid"],))
+            conn.execute("INSERT INTO fact_history(fact_uid,event,detail,at) VALUES (?,?,?,?)",
+                         (r["uid"], "merged", "duplicado de " + keep, at))
+
+
 # ---------------------------------------------------------------- eventos
 
 def apply_event(conn: sqlite3.Connection, ev: Dict[str, Any]) -> Optional[int]:
-    """Aplica un evento del diario a la base (idempotente)."""
+    """Aplica un evento del diario a la base (idempotente por event_id)."""
+    eid = ev.get("event_id") or event_id(ev)
+    if conn.execute("SELECT 1 FROM applied_events WHERE event_id=?", (eid,)).fetchone():
+        return None
+    conn.execute("INSERT INTO applied_events(event_id, origin, at) VALUES (?,?,?)", (eid, ev.get("origin"), ev.get("at")))
+    return _apply(conn, ev)
+
+
+def _apply(conn: sqlite3.Connection, ev: Dict[str, Any]) -> Optional[int]:
     op, at = ev["op"], ev["at"]
     if op == "remember":
         if conn.execute("SELECT 1 FROM facts WHERE uid=?", (ev["uid"],)).fetchone():
             return None
         cur = conn.execute(
             "INSERT INTO facts(uid,kind,text,scope,source,source_date,recorded_at,verified_at,confidence,status,"
-            "provisional,supersedes,tags,hash) VALUES (?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?)",
+            "provisional,supersedes,tags,hash,origin) VALUES (?,?,?,?,?,?,?,?,?, 'active', ?,?,?,?,?)",
             (ev["uid"], ev["kind"], ev["text"], ev["scope"], ev["source"], ev.get("source_date"), at, at,
              ev["confidence"], 1 if ev.get("provisional") else 0, ev.get("supersedes"),
-             dbm.dumps(ev.get("tags", [])), text_hash(ev["text"])))
+             dbm.dumps(ev.get("tags", [])), text_hash(ev["text"]), ev.get("origin")))
         fid = int(cur.lastrowid)
         dbm.fts_put(conn, "fts_facts", fid, {"text": ev["text"], "tags": " ".join(ev.get("tags", []))})
         conn.execute("INSERT INTO fact_history(fact_uid,event,detail,at) VALUES (?,?,?,?)",
@@ -82,10 +137,13 @@ def apply_event(conn: sqlite3.Connection, ev: Dict[str, Any]) -> Optional[int]:
                          (eid, "fact", fid))
         from .indexer import link_entities
         link_entities(conn, "fact", fid, ev["scope"], ev["text"])
+        _merge_duplicates(conn, ev["scope"], text_hash(ev["text"]), at)
         return fid
     if op in ("reconfirm", "verify"):
+        row = conn.execute("SELECT verified_at FROM facts WHERE uid=?", (ev["uid"],)).fetchone()
+        newest = at if not row or dbm.to_epoch(at) >= dbm.to_epoch(row["verified_at"] or "") else row["verified_at"]
         conn.execute("UPDATE facts SET verified_at=?, confidence=MAX(confidence, ?) WHERE uid=?",
-                     (at, ev.get("confidence", 0), ev["uid"]))
+                     (newest, ev.get("confidence", 0), ev["uid"]))
         conn.execute("INSERT INTO fact_history(fact_uid,event,detail,at) VALUES (?,?,?,?)",
                      (ev["uid"], "reconfirmed" if op == "reconfirm" else "verified", ev.get("source"), at))
         return None
@@ -142,6 +200,8 @@ def _find_or_create_entity(conn: sqlite3.Connection, name: str, scope: str, at: 
 
 def _commit(conn: sqlite3.Connection, home: str, ev: Dict[str, Any]) -> Optional[int]:
     """Aplica en la base y escribe el diario dentro de la misma transacción."""
+    ev.setdefault("origin", device_id(home))
+    ev["event_id"] = event_id(ev)
     with dbm.transaction(conn):
         result = apply_event(conn, ev)
         _append_journal(home, ev)
@@ -178,7 +238,7 @@ def remember(conn: sqlite3.Connection, home: str, *, text: str, kind: str, scope
         if not row:
             raise MemoryError_("No existe el recuerdo a corregir: %s" % supersedes)
         supersedes = row["uid"]
-    at = dbm.now_iso()
+    at = dbm.utc_iso()
     if not supersedes:
         h = text_hash(text)
         dup = conn.execute("SELECT uid FROM facts WHERE scope=? AND hash=? AND status='active'", (scope, h)).fetchone()
@@ -190,7 +250,7 @@ def remember(conn: sqlite3.Connection, home: str, *, text: str, kind: str, scope
                     warnings.append("Casi idéntico a un recuerdo existente: se reconfirma en lugar de duplicar.")
                     break
         if dup is not None:
-            _commit(conn, home, {"op": "reconfirm", "uid": dup["uid"], "at": at, "source": source,
+            _commit(conn, home, {"op": "reconfirm", "uid": dup["uid"], "scope": scope, "at": at, "source": source,
                                  "confidence": confidence})
             return "reconfirmed", dup["uid"], warnings
     uid = "f-" + uuid.uuid4().hex[:12]
@@ -217,13 +277,14 @@ def resolve_fact(conn: sqlite3.Connection, ref: str) -> sqlite3.Row:
 
 def forget(conn, home, ref: str, reason: str) -> str:
     row = resolve_fact(conn, ref)
-    _commit(conn, home, {"op": "retract", "uid": row["uid"], "reason": reason, "at": dbm.now_iso()})
+    _commit(conn, home, {"op": "retract", "uid": row["uid"], "scope": row["scope"], "reason": reason,
+                         "at": dbm.utc_iso()})
     return row["uid"]
 
 
 def verify(conn, home, ref: str, source: str) -> str:
     row = resolve_fact(conn, ref)
-    _commit(conn, home, {"op": "verify", "uid": row["uid"], "source": source, "at": dbm.now_iso(),
+    _commit(conn, home, {"op": "verify", "uid": row["uid"], "scope": row["scope"], "source": source, "at": dbm.utc_iso(),
                          "confidence": row["confidence"]})
     return row["uid"]
 
@@ -238,13 +299,39 @@ def add_entity(conn, home, *, name: str, etype: str, scope: str, aliases: Iterab
     attrs = {k: privacy.redact(str(v))[0] for k, v in (attrs or {}).items()}
     return int(_commit(conn, home, {"op": "entity", "name": name, "type": etype, "scope": scope,
                                     "aliases": list(aliases), "attrs": attrs, "source": source,
-                                    "at": dbm.now_iso()}))
+                                    "at": dbm.utc_iso()}))
 
 
 def relate(conn, home, *, src: str, rel: str, dst: str, scope: str, source: Optional[str] = None,
            confidence: float = 0.8, dst_scope: Optional[str] = None) -> None:
     _commit(conn, home, {"op": "relate", "src": src, "rel": rel, "dst": dst, "scope": scope,
-                         "dst_scope": dst_scope, "source": source, "confidence": confidence, "at": dbm.now_iso()})
+                         "dst_scope": dst_scope, "source": source, "confidence": confidence, "at": dbm.utc_iso()})
+
+
+def ingest_remote(conn: sqlite3.Connection, home: str, events: List[Dict[str, Any]]) -> int:
+    """Aplica eventos recibidos del almacén remoto y los añade al diario local (caché offline)."""
+    n = 0
+    with dbm.transaction(conn):
+        for ev in events:
+            ev = {k: v for k, v in ev.items() if k not in ("seq", "client")}
+            if not ev.get("event_id") or conn.execute("SELECT 1 FROM applied_events WHERE event_id=?",
+                                                      (ev["event_id"],)).fetchone():
+                continue
+            apply_event(conn, ev)
+            _append_journal(home, ev)
+            n += 1
+    return n
+
+
+def conflicts(conn: sqlite3.Connection, scopes: List[str]) -> List[List[sqlite3.Row]]:
+    """Correcciones concurrentes: dos o más recuerdos activos que corrigen al mismo."""
+    m = ",".join("?" * len(scopes))
+    groups = []
+    for r in conn.execute("SELECT supersedes FROM facts WHERE status='active' AND supersedes IS NOT NULL "
+                          "AND scope IN (%s) GROUP BY supersedes HAVING count(*) > 1" % m, scopes):
+        groups.append(conn.execute("SELECT * FROM facts WHERE supersedes=? AND status='active' ORDER BY id",
+                                   (r["supersedes"],)).fetchall())
+    return groups
 
 
 def replay(conn: sqlite3.Connection, home: str) -> int:

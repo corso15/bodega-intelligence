@@ -10,7 +10,7 @@ import time
 import unicodedata
 from typing import Any, Dict, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = [
     """
@@ -159,6 +159,26 @@ def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
 
 
+def utc_iso() -> str:
+    """Marca temporal de eventos: UTC explícito (comparable entre equipos y zonas horarias)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def to_epoch(ts: str) -> float:
+    """Acepta '...Z', con desfase, o sin zona (eventos antiguos: hora local del equipo)."""
+    import datetime as _dt
+    if not ts:
+        return 0.0
+    t = ts.strip().replace("Z", "+00:00")
+    if len(t) >= 5 and t[-5] in "+-" and t[-3] != ":" and t[-4:].isdigit():
+        t = t[:-2] + ":" + t[-2:]
+    try:
+        d = _dt.datetime.fromisoformat(t)
+    except ValueError:
+        return 0.0
+    return d.timestamp()
+
+
 def fold(text: str) -> str:
     """Minúsculas, sin acentos, espacios normalizados."""
     text = unicodedata.normalize("NFKD", text or "")
@@ -227,6 +247,11 @@ def migrate(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS fts_facts (rowid INTEGER PRIMARY KEY, text, tags)")
         conn.execute("CREATE TABLE IF NOT EXISTS fts_entities (rowid INTEGER PRIMARY KEY, name, aliases)")
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5', ?)", ("1" if fts else "0",))
+    # v2: procedencia, eventos aplicados (idempotencia de la sincronización remota).
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(facts)")}
+    if "origin" not in cols:
+        conn.execute("ALTER TABLE facts ADD COLUMN origin TEXT")
+    conn.execute("CREATE TABLE IF NOT EXISTS applied_events (event_id TEXT PRIMARY KEY, origin TEXT, at TEXT)")
     if current < SCHEMA_VERSION:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 

@@ -15,7 +15,11 @@ CALLS = {
     "brain_enroll": "select public.brain_enroll(code => (:'args'::jsonb->>'code'))",
     "brain_push": "select public.brain_push(events => (:'args'::jsonb->'events'))",
     "brain_pull": "select public.brain_pull(since => (:'args'::jsonb->>'since')::bigint, lim => (:'args'::jsonb->>'lim')::int)",
-    "brain_search": "select public.brain_search(q => (:'args'::jsonb->>'q'), lim => coalesce((:'args'::jsonb->>'lim')::int, 8))",
+    "brain_search": "select public.brain_search(q => (:'args'::jsonb->>'q'), "
+                    "scopes => (select array_agg(x) from jsonb_array_elements_text(nullif(:'args'::jsonb->'scopes', 'null')) x), "
+                    "lim => coalesce((:'args'::jsonb->>'lim')::int, 8))",
+    "brain_recent": "select public.brain_recent(scope => (:'args'::jsonb->>'scope'), lim => coalesce((:'args'::jsonb->>'lim')::int, 10))",
+    "brain_get": "select public.brain_get(uid => (:'args'::jsonb->>'uid'))",
 }
 
 

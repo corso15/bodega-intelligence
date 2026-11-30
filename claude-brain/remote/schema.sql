@@ -170,7 +170,8 @@ begin
         values (e.uid, e.scope, p->>'kind', p->>'text', p->>'source', p->>'source_date',
                 coalesce((p->>'confidence')::real, 0.8), coalesce((p->>'provisional')::boolean, false), 'active',
                 p->>'supersedes', brain.text_hash(p->>'text'), e.origin, e.event_at, e.event_at,
-                to_tsvector('simple', brain.fold((p->>'text') || ' ' || coalesce(p->>'tags', ''))))
+                to_tsvector('simple', brain.fold((p->>'text') || ' ' || coalesce(p->>'tags', '') || ' ' ||
+                            regexp_replace(p->>'text', '[^[:alnum:]]+', ' ', 'g'))))
         on conflict (uid) do nothing;
         if p->>'supersedes' is not null then
             update brain.facts set status = 'superseded'

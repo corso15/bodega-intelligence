@@ -125,6 +125,36 @@ definitivo de un dato sensible del índice, del diario y de las copias).
 Pruebas: `tests/test_remote.py` usa un Postgres real con el mismo `schema.sql` y una pasarela que imita
 PostgREST y el proxy de Cloud (`BRAIN_TEST_PG`).
 
+## Conector MCP remoto (v3) — una sola memoria para todos los entornos
+
+`remote/mcp/index.ts` (Supabase Edge Function `brain-mcp`, MCP Streamable HTTP sin estado) expone el mismo
+almacén por HTTPS: funciona con el Mac apagado y desde cualquier cliente MCP. No guarda nada propio: usa las RPC
+`brain_*` con el token del cliente, así que permisos por ámbito, rechazo de secretos, enmascarado y deduplicación
+son los mismos que en el Mac. Herramientas: `search`, `fetch` (formato compatible con ChatGPT), `recent`,
+`remember` (con `supersedes` para corregir), `forget`, `whoami`. Las `instructions` del servidor piden consultar
+antes de responder y guardar solo lo verificado.
+
+URL: `https://<proyecto>.supabase.co/functions/v1/brain-mcp/<token>` (o la URL sin token y la cabecera
+`Authorization: Bearer <token>` / `x-brain-token`). Cada agente tiene su propio token (procedencia y revocación):
+
+```sql
+select brain.new_client('codex', array['shared','biz:*','project:*'], array['shared','biz:*','project:*']); -- devuelve el token una vez
+update brain.clients set revoked_at = now() where name = 'codex';                                          -- revocar
+```
+
+| Cliente | Cómo conectarlo | Consulta / alimentación |
+|---|---|---|
+| Claude (Chat, Web, Desktop, móvil, Cowork, Code en la nube) | Ajustes → Conectores → Añadir conector personalizado → URL con token. Se comparte en todas las superficies de la cuenta | Por las `instructions` del servidor y la petición del usuario (sin hooks) |
+| Claude Code en el Mac | Ya tiene `brain mcp` local + hooks (más rápido, con documentos indexados) | Automática (hooks) |
+| ChatGPT | Ajustes → Conectores → modo desarrollador → Crear → URL con token, sin autenticación | `search`/`fetch` estándar |
+| Codex (CLI/IDE) | `~/.codex/config.toml`: `[mcp_servers.brain]` con `url = "…/brain-mcp"` y `bearer_token_env_var = "BRAIN_MCP_TOKEN"`; o en el Mac, `command = "~/.claude-brain/bin/brain"`, `args = ["mcp"]` | AGENTS.md: «consulta `search` antes de responder; guarda con `remember`» |
+| Otros agentes | Cualquier cliente MCP HTTP, o las RPC `brain_*` directamente | — |
+
+El Mac recibe lo escrito por el conector en la siguiente sincronización (autosync cada 30 min o hook
+SessionStart); lo escrito en el Mac llega al conector al enviarse la cola. Proyectos nuevos: `project:<nombre>`
+está permitido por el comodín `project:*` sin tocar la configuración; en el Mac el ámbito se crea solo.
+Esquema adicional: `remote/v3-mcp.sql` (idempotente). Pruebas: `tests/mcp_smoke.py` (Deno + Postgres de pruebas).
+
 ## Pruebas
 
 ```sh

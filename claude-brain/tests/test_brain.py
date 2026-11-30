@@ -166,6 +166,31 @@ class TestIncrementalIndex(BrainTestCase):
         self.assertIn("biz:a", out)
         self.assertIn("(ámbito no legible)", out)
 
+    def test_digest_promotes_key_documents_only(self):
+        self.setup_scopes()
+        self.write("TRASPASO.md", "Decisión: el recuento empieza por la cámara")
+        self.write("docs/guia.md", "Guía de uso")
+        self.write("Gastos Triana/4Trimestre/Makro/factura-1.pdf", "x")
+        self.write("notas.txt", "cosas varias")
+        self.brain("source", "add", "folder", self.data, "--scope", "project:a", "--name", "docs")
+        self.brain("sync")
+        out = self.brain("digest")
+        self.assertIn("clave 2", out)
+        self.assertIn("pendientes 2", out)
+        self.assertIn("operativos 1", out)
+        self.assertNotIn("factura-1", out)
+        self.brain("remember", "El recuento empieza por la cámara", "--kind", "decision", "--source", "docs/TRASPASO.md")
+        did = [l for l in self.brain("digest").splitlines() if "guia.md" in l][0].split()[0]
+        self.assertIn("pendientes 1", self.brain("digest"))
+        self.brain("digest", "--done", did)
+        self.assertIn("pendientes 0", self.brain("digest"))
+        # Si el documento cambia, vuelve a ser candidato.
+        import time as _t
+        _t.sleep(1.1)
+        self.write("docs/guia.md", "Guía de uso v2 con una regla nueva")
+        self.brain("sync")
+        self.assertIn("pendientes 1", self.brain("digest"))
+
     def test_path_entities_and_relations(self):
         self.setup_scopes()
         self.write("Gastos Triana/4Trimestre/Saba Tradición/f1.txt", "Factura 1")

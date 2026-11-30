@@ -713,6 +713,13 @@ def _hook_session_start(ctx: Ctx) -> None:
     nf = ctx.conn.execute("SELECT count(*) FROM facts WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
     nd = ctx.conn.execute("SELECT count(*) FROM documents WHERE status='active' AND scope IN (%s)" % m, scopes).fetchone()[0]
     nc = len(memory.conflicts(ctx.conn, scopes))
+    try:
+        from . import digest
+        npend = len(digest.audit(ctx.conn, scopes)["pendientes"])
+    except Exception:
+        npend = 0
+    if npend:
+        remote_note += " · %d documentos clave sin convertir en conocimiento (`brain digest`)" % npend
     _out("claude-brain: ámbito %s · %d recuerdos · %d documentos%s%s. Consulta con `brain search`/`brain brief` "
          "cuando sea relevante." % (scope, nf, nd, remote_note, (" · %d conflictos (`brain conflicts`)" % nc) if nc else ""))
     last = ctx.conn.execute("SELECT max(started_at) FROM sync_runs").fetchone()[0]
@@ -891,6 +898,33 @@ def cmd_resolve(ctx: Ctx, a) -> int:
         _err(str(exc))
         return EXIT_REFUSED
     _out("Conflicto resuelto: se mantiene F%s, retirados %d." % (keep["id"], len(rivals)) if rivals else "No había conflicto.")
+    return 0
+
+
+def cmd_digest(ctx: Ctx, a) -> int:
+    """Documentos clave indexados que aún no se han convertido en conocimiento recuperable."""
+    from . import digest
+    if a.done:
+        for ref in a.done:
+            try:
+                digest.mark(ctx.conn, int(ref.lstrip("Dd")))
+            except (LookupError, ValueError):
+                _err("No existe %s" % ref)
+                return 1
+        _out("Marcados como revisados: %s" % ", ".join(a.done))
+        return 0
+    scopes = cf.readable_scopes(ctx.cfg, ctx.context_scope())
+    if a.all_scopes:
+        scopes = sorted({r[0] for r in ctx.conn.execute("SELECT DISTINCT scope FROM documents")} - {"private"})
+    r = digest.audit(ctx.conn, scopes)
+    _out("Documentos %d · clave %d (promovidos %d, revisados %d, pendientes %d) · operativos %d · otros %d · "
+         "recuerdos activos %d [%s]" % (r["total"], r["clave"], r["promovidos"], r["revisados"], len(r["pendientes"]),
+                                        r["operativo"], r["otro"], r["recuerdos"], ", ".join(scopes)))
+    for d in r["pendientes"][:a.n]:
+        _out("D%s [%s] %s → %s" % (d["id"], d["scope"], (d["updated_at"] or "")[:10], d["uri"]))
+    if r["pendientes"]:
+        _out("Convierte lo verificable con `brain remember … --source <ruta>` (cita la ruta) o marca con "
+             "`brain digest --done D<n>` si no aporta conocimiento.")
     return 0
 
 
@@ -1220,6 +1254,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id")
     sp.add_argument("--allow-cross", action="store_true")
     add("mcp", cmd_mcp, "servidor MCP por stdio")
+    sp = add("digest", cmd_digest, "documentos clave pendientes de convertir en conocimiento")
+    sp.add_argument("-n", type=int, default=10)
+    sp.add_argument("--done", action="append", help="D<n> revisado sin conocimiento nuevo")
+    sp.add_argument("--all-scopes", action="store_true", help="auditoría global (excepto private)")
     add("suggest-sources", cmd_suggest, "propone fuentes (no añade nada)")
     sp = add("projects", cmd_projects, "detecta y conecta proyectos")
     sp.add_argument("action", choices=["detect", "connect"])

@@ -308,21 +308,26 @@ end $$;
 
 -- Búsqueda remota compacta (para clientes sin caché local): solo recuerdos activos de ámbitos legibles.
 create or replace function public.brain_search(q text, scopes text[] default null, lim int default 8)
-returns jsonb
-language plpgsql security definer set search_path = brain, pg_temp as $$
+returns jsonb language plpgsql security definer set search_path = brain, pg_temp as $$
 declare
     c brain.clients := brain.current_client();
-    tsq tsquery := plainto_tsquery('simple', brain.fold(q));
+    base text := plainto_tsquery('simple', brain.fold(q))::text;
+    -- Prefijos (proveedor → proveedores) y coincidencia parcial (OR); las que cumplen todas las palabras van primero.
+    pre text := regexp_replace(base, '''([^'']+)''', '''\1'':*', 'g');
+    q_and tsquery := nullif(pre, '')::tsquery;
+    q_or tsquery := nullif(replace(pre, ' & ', ' | '), '')::tsquery;
 begin
-    return coalesce((
-        select jsonb_agg(r) from (
-            select f.uid, f.scope, f.kind, f.text, f.source, f.source_date, f.confidence, f.provisional, f.origin,
-                   round((ts_rank(f.tsv, tsq) * f.confidence)::numeric, 4) as score
-              from brain.facts f
-             where f.status = 'active' and f.tsv @@ tsq and brain.scope_ok(f.scope, c.read_scopes)
-               and (scopes is null or f.scope = any(scopes))
-             order by ts_rank(f.tsv, tsq) * f.confidence desc, f.recorded_at desc
-             limit least(greatest(lim, 1), 50)) r), '[]');
+    if q_or is null then
+        return '[]'::jsonb;
+    end if;
+    return coalesce((select jsonb_agg(r) from (
+        select f.uid, f.scope, f.kind, f.text, f.source, f.source_date, f.confidence, f.provisional, f.origin,
+               round(((ts_rank(f.tsv, q_or) + case when f.tsv @@ q_and then 1 else 0 end) * f.confidence)::numeric, 4) as score
+          from brain.facts f
+         where f.status = 'active' and f.tsv @@ q_or and brain.scope_ok(f.scope, c.read_scopes)
+           and (scopes is null or f.scope = any(scopes))
+         order by (f.tsv @@ q_and) desc, ts_rank(f.tsv, q_or) * f.confidence desc, f.recorded_at desc
+         limit least(greatest(lim, 1), 50)) r), '[]');
 end $$;
 
 -- Altas (solo administración: SQL con rol de servicio, nunca desde clientes).

@@ -38,5 +38,10 @@ huella SHA-256 y un extracto acotado (≤4.000 caracteres, con secretos eliminad
 - `brain sync [--source N] [--dry-run]` incremental (detecta nuevos, modificados, movidos, desaparecidos, duplicados). `brain sources` lista estado.
 - Excluidos siempre: `.env*`, claves, certificados, tokens, llaveros, `.ssh`, `.git`, `node_modules`, etc.
 
+## Convertir documentos en conocimiento
+- `brain digest` lista documentos clave (decisiones, traspasos, reglas, datos maestros) cambiados que ningún recuerdo cita todavía. Claude Chat y el móvil solo ven recuerdos, no documentos.
+- Por cada uno: extrae hechos verificables con `brain remember … --source <ruta del documento>`, etiquetando `--tag confirmado|inferencia|conflicto|estado-AAAA-MM-DD`. Si no aporta nada, usa `brain digest --done D<n>`.
+- Facturas, tickets, nóminas y extractos no se convierten: viven en la BD de la app.
+
 ## Mantenimiento
 `brain status` · `brain check` (integridad) · `brain recover` (restaura la última copia sana y reaplica el diario) · `brain backup` · `brain restore <archivo>` · `brain rebuild` · `brain export <archivo.jsonl>` · `brain embed` (vectores locales con Ollama si `embeddings.backend=ollama`).

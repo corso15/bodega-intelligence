@@ -61,6 +61,8 @@ class TestSharedMemory(unittest.TestCase):
         self.gw = Gateway(PG + ["-d", DBNAME], inject_token=CLOUD_TOKEN, placeholder=remote.PROXY_PLACEHOLDER).start()
         self.tmp = tempfile.mkdtemp(prefix="brain-remote-")
         self._env = dict(os.environ)
+        for var in ("BRAIN_REMOTE_URL", "BRAIN_REMOTE_KEY", "BRAIN_TOKEN_MODE", "BRAIN_TOKEN"):
+            os.environ.pop(var, None)  # nunca apuntar las pruebas al almacén real del entorno Cloud
         self.cwd = os.getcwd()
         self.proj = os.path.join(self.tmp, "proj-a")
         os.makedirs(self.proj)

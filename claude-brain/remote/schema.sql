@@ -332,14 +332,31 @@ returns void language sql security definer set search_path = brain, pg_temp as $
     values (encode(extensions.digest(code, 'sha256'), 'hex'), client_name, read_scopes, write_scopes, now() + valid)
 $$;
 
+-- Diagnóstico sin exponer secretos: solo indica si llega el token y su rango de longitud.
+create or replace function public.brain_ping() returns jsonb
+language sql stable security definer set search_path = brain, pg_temp as $$
+    select jsonb_build_object('token_present', h ? 'x-brain-token',
+           'token_len_ok', length(coalesce(h->>'x-brain-token', '')) >= 32,
+           'token_len_bucket', case when not (h ? 'x-brain-token') then 'none'
+                                    when length(h->>'x-brain-token') < 16 then '<16'
+                                    when length(h->>'x-brain-token') < 32 then '16-31' else '>=32' end,
+           'has_bearer_prefix', coalesce(h->>'x-brain-token', '') ilike 'bearer %')
+      from (select coalesce(nullif(current_setting('request.headers', true), '')::jsonb, '{}'::jsonb) h) s
+$$;
+
 revoke all on function brain.create_enrollment(text, text, text[], text[], interval) from public;
 revoke all on function brain.project(brain.events) from public;
 revoke all on function brain.current_client() from public;
 revoke all on function public.brain_whoami(), public.brain_enroll(text), public.brain_push(jsonb),
-                public.brain_pull(bigint, int), public.brain_search(text, text[], int) from public;
+                public.brain_pull(bigint, int), public.brain_search(text, text[], int), public.brain_ping() from public;
 do $$ begin
     if exists (select 1 from pg_roles where rolname = 'anon') then
+        -- Supabase concede por defecto EXECUTE a anon/authenticated: se cierra todo salvo la API.
+        execute 'revoke all on function brain.create_enrollment(text, text, text[], text[], interval),
+                 brain.project(brain.events), brain.current_client() from anon, authenticated';
+        execute 'revoke all on function public.brain_whoami(), public.brain_enroll(text), public.brain_push(jsonb),
+                 public.brain_pull(bigint, int), public.brain_search(text, text[], int), public.brain_ping() from authenticated';
         execute 'grant execute on function public.brain_whoami(), public.brain_enroll(text), public.brain_push(jsonb),
-                 public.brain_pull(bigint, int), public.brain_search(text, text[], int) to anon';
+                 public.brain_pull(bigint, int), public.brain_search(text, text[], int), public.brain_ping() to anon';
     end if;
 end $$;

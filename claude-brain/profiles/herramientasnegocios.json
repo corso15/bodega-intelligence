@@ -1,0 +1,17 @@
+{
+  "_doc": "Perfil de HerramientasNegocios. Aplicarlo (`brain profile apply`) autoriza la carpeta maestra en solo lectura. PRIVADO/ queda fuera del índice y de la sincronización; el ZIP se registra solo como metadatos (su contenido ya está extraído en la carpeta).",
+  "scopes": {
+    "project:herramientasnegocios": {"title": "HerramientasNegocios (web de afiliación SaaS/IA B2B)", "confidential": true, "reads": []}
+  },
+  "projects": [
+    {"match": "*/Documents/HerramientasNegocios", "scope": "project:herramientasnegocios"}
+  ],
+  "sources": [
+    {"name": "herramientasnegocios", "kind": "folder", "scope": "project:herramientasnegocios", "content": "excerpt",
+     "root_candidates": ["~/Documents/HerramientasNegocios"],
+     "no_default_rules": true,
+     "exclude": ["*/PRIVADO/*", "*/privado/*", "*/PRIVADO", "*.xls", "*.xlsx"],
+     "scope_rules": [{"glob": "*.zip", "content": "metadata"}, {"glob": "*.mp4", "content": "metadata"},
+                     {"glob": "*.mov", "content": "metadata"}]}
+  ]
+}
